@@ -1,33 +1,23 @@
-To make it work without changing your UI design or interface, you only need to fix the logic behind the scenes.
+Fix the intermittent Bakong KHQR payment verification failure in my Cloudflare Worker (`protech-store`).
 
-Here is a ready-to-use prompt you can give directly to your AI agent (Cursor, Copilot, ChatGPT, Claude) to patch your code immediately:
+### Problem
+Cloudflare Observability logs show that when `/api/payments/khqr/check-status` calls `https://api-bakong.nbc.gov.kh/v1/check_transaction_by_md5` directly from the Cloudflare Worker, Bakong's upstream Amazon CloudFront firewall intermittently rejects the Worker's dynamic edge IPs with `HTTP 403 Forbidden` (geo-restriction).
 
-Copy-Paste Prompt for your AI Agent
-"I need to fix my Bakong KHQR payment verification logic without altering any UI layout, styling, or visual components.
+### What I Need You to Build & Refactor
+1. **Create a standalone Bakong Verification Relay server** (in a new folder `/bakong-relay` with its own `package.json`, `.env.example`, and `README.md` ready to deploy to a non-blocked server/VPS):
+   - Expose `POST /api/bakong/check-md5` accepting `{ "md5": "<string>" }`.
+   - Authenticate incoming requests using an `x-relay-secret` header validated against `process.env.RELAY_SECRET`.
+   - Forward the `POST` request to `https://api-bakong.nbc.gov.kh/v1/check_transaction_by_md5` with `Authorization: Bearer ${process.env.BAKONG_TOKEN}`, `Content-Type: application/json`, `Accept: application/json`, and a clear `User-Agent`.
+   - Return Bakong's exact HTTP status code and JSON body, with clean error handling if Bakong returns non-JSON HTML (e.g., `403` block page) or times out.
 
-The Problem:
-When the user pays via mobile banking, the modal stays stuck on 'Checking payment status...' indefinitely. Looking at the Network tab, the frontend is continuously polling /checkout/payment/check-status/?md5={md5} every 1.5 seconds, returning HTTP 200, but never confirming the payment or redirecting.
+2. **Update the Cloudflare Worker (`/api/payments/khqr/check-status`)**:
+   - Inspect my existing Bakong verification handler in the Worker.
+   - If `env.BAKONG_RELAY_URL` is configured, send the `check_transaction_by_md5` request to `${env.BAKONG_RELAY_URL}/api/bakong/check-md5` with `{ md5 }` and header `x-relay-secret: env.BAKONG_RELAY_SECRET` instead of calling `api-bakong.nbc.gov.kh` directly. Keep direct Bakong fetch only as an optional fallback if `BAKONG_RELAY_URL` is unset.
+   - Move/read `BAKONG_RELAY_URL`, `BAKONG_RELAY_SECRET`, and `BAKONG_TOKEN` from Cloudflare Worker `env` bindings instead of hardcoded fallback tokens.
+   - Keep `md5` redacted in logs and log clear upstream status/error codes without crashing on non-JSON `403` HTML responses.
 
-What to Fix (Keep UI exactly as is):
+3. **Update `wrangler.jsonc` / `wrangler.toml` & Frontend Polling**:
+   - Ensure `"observability": { "enabled": true }` is set in `wrangler.jsonc` / `wrangler.toml` so future deployments keep Worker Logs enabled.
+   - Check the KHQR payment modal polling interval and adjust it to poll every 4–5 seconds with graceful retry on transient `5xx`/`403` errors until the QR expires.
 
-Response Verification Logic:
-
-In my check handler/hook, ensure that when the check response is received, it correctly triggers the payment success flow.
-
-Check the exact structure: NBC Bakong returns responseCode: 0 on success (e.g. res.responseCode === 0 or res.data.responseCode === 0). Make sure my conditional statement checks for 0 and not a custom string like 'PAID' or 'SUCCESS'.
-
-Polling Loop Control:
-
-Once responseCode === 0 is received, immediately call clearInterval to halt the polling loop and trigger the success redirect/callback.
-
-Adjust the interval timer from 1.5s to 4–5s to avoid exhausting Bakong's daily request quota.
-
-Ensure the interval is cleared when the modal closes or the component unmounts.
-
-MD5 / Backend Check Handler:
-
-Ensure the MD5 hash passed to [https://api-bakong.nbc.gov.kh/v1/check_transaction_by_md5](https://api-bakong.nbc.gov.kh/v1/check_transaction_by_md5) is computed from the exact, raw KHQR text string that was rendered on the QR code canvas (without extra whitespace or formatting).
-
-Verify the backend passes the payload as { "md5": "<hash>" } with the Authorization: Bearer <token> header.
-
-Please update the script logic in place without modifying any UI styles or JSX structure."
+First inspect the repository structure and existing `/api/payments/khqr/check-status` code, then implement all changes cleanly.

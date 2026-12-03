@@ -4,8 +4,9 @@ import { checkKhqrStatusApi, getGuestEmail } from "../../services/api";
 import { formatMoney } from "../../utils/format";
 import bakongLogo from "../../assets/image.png";
 
-const POLL_INTERVAL_MS = 3000;
-const MAX_CONSECUTIVE_FAILURES = 3;
+const POLL_INTERVAL_MS = 4500;
+const MAX_CONSECUTIVE_FAILURES = 5;
+const QR_EXPIRY_FALLBACK_MS = 30 * 60 * 1000;
 
 const BAKONG_APP_STORE = "https://apps.apple.com/kh/app/bakong/id1440829141";
 const BAKONG_PLAY_STORE =
@@ -41,6 +42,17 @@ const KhqrPaymentModal = ({
   const intervalRef = useRef(null);
   const checkingRef = useRef(false);
   const failureCountRef = useRef(0);
+  const expiresAtRef = useRef(
+    paymentData?.expires_at
+      ? Number(paymentData.expires_at) * 1000
+      : Date.now() + QR_EXPIRY_FALLBACK_MS,
+  );
+
+  useEffect(() => {
+    expiresAtRef.current = paymentData?.expires_at
+      ? Number(paymentData.expires_at) * 1000
+      : Date.now() + QR_EXPIRY_FALLBACK_MS;
+  }, [md5, paymentData?.expires_at]);
 
   // Latest values via refs so checkStatus stays referentially stable and the
   // polling effect never re-runs (which is what caused the infinite loop).
@@ -73,6 +85,13 @@ const KhqrPaymentModal = ({
   const checkStatus = useCallback(async () => {
     const md5Value = md5Ref.current;
     if (!md5Value || statusRef.current === "paid") return;
+    if (Date.now() >= expiresAtRef.current) {
+      stopPolling();
+      setStatus("pending");
+      setPollPaused(true);
+      setCheckError("QR code has expired. Please generate a new QR code.");
+      return;
+    }
     if (checkingRef.current) return; // never overlap checks
     checkingRef.current = true;
 
@@ -103,11 +122,15 @@ const KhqrPaymentModal = ({
         setCheckError(
           "Payment was declined or failed. Please check your transaction and try again.",
         );
+      } else if (res.data?.status === "GATEWAY_ERROR") {
+        setStatus("pending");
+        setCheckError(
+          "Temporary verification delay. Retrying automatically...",
+        );
       } else {
         setStatus("pending");
       }
     } catch (err) {
-      failureCountRef.current += 1;
       setStatus("pending");
 
       // Server-side auth configuration failure (missing/expired Bakong token).
@@ -124,6 +147,19 @@ const KhqrPaymentModal = ({
         return;
       }
 
+      const httpStatus = err.response?.status;
+      const isTransientGatewayError =
+        httpStatus === 403 || (httpStatus >= 500 && httpStatus < 600);
+
+      if (isTransientGatewayError) {
+        // Gracefully retry on transient 5xx/403 errors until the QR expires.
+        setCheckError(
+          "Temporary verification delay. Retrying automatically...",
+        );
+        return;
+      }
+
+      failureCountRef.current += 1;
       const message =
         err.response?.data?.error || "Payment status check failed. Retrying...";
       setCheckError(message);
@@ -300,7 +336,7 @@ const KhqrPaymentModal = ({
                   ? "Checking payment status..."
                   : pollPaused
                     ? "Automatic checking paused."
-                    : "Waiting for payment. Checking every 3 seconds..."}
+                    : "Waiting for payment. Checking every 4-5 seconds..."}
               </p>
             </div>
 

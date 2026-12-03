@@ -1,0 +1,14 @@
+{
+  "name": "bakong-relay",
+  "version": "1.0.0",
+  "description": "Standalone Bakong Open API verification relay for Cloudflare Workers",
+  "main": "server.js",
+  "type": "module",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}

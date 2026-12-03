@@ -2,6 +2,9 @@
   "name": "protech-store",
   "main": "Frontend/worker/index.js",
   "compatibility_date": "2025-04-01",
+  "observability": {
+    "enabled": true
+  },
   "assets": {
     "directory": "./Frontend/dist",
     "binding": "ASSETS",

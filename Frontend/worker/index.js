@@ -610,8 +610,14 @@ function generateKhqrPayload(orderNumber, amount, currency = "USD") {
   };
 }
 
-let bakongToken =
-  "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJkYXRhIjp7ImlkIjoiYTY5Zjg2M2M2NDc3NDUwMSJ9LCJpYXQiOjE3OTEyNjU3OTksImV4cCI6MTc5OTA0MTc5OX0.mjU4Mc5ON7tg1C-kKuDC5TVSftBR66XooPEFdGJo840";
+let renewedBakongToken = "";
+
+function redactMd5(md5Hash) {
+  const s = String(md5Hash || "").trim();
+  if (!s) return "empty";
+  if (s.length <= 8) return "***";
+  return `${s.slice(0, 4)}...${s.slice(-4)}`;
+}
 
 function parseJwtClaims(token) {
   try {
@@ -627,36 +633,188 @@ function parseJwtClaims(token) {
 
 function selectActiveBakongToken(env) {
   const envTok = String(env?.BAKONG_TOKEN || "").trim();
-  const fallbackTok = String(bakongToken || "").trim();
-  if (!envTok) return { token: fallbackTok, source: "worker_fallback" };
+  const cachedTok = String(renewedBakongToken || "").trim();
+  if (!envTok && !cachedTok) return { token: "", source: "missing" };
+  if (!envTok) return { token: cachedTok, source: "runtime_renewed" };
   if (envTok.startsWith("rbk")) return { token: envTok, source: "env.BAKONG_TOKEN(relay)" };
-  if (!fallbackTok) return { token: envTok, source: "env.BAKONG_TOKEN" };
+  if (!cachedTok) return { token: envTok, source: "env.BAKONG_TOKEN" };
 
   const envClaims = parseJwtClaims(envTok);
-  const fbClaims = parseJwtClaims(fallbackTok);
+  const cachedClaims = parseJwtClaims(cachedTok);
   const nowSec = Math.floor(Date.now() / 1000);
   const envExpired = envClaims?.exp && envClaims.exp <= nowSec;
-  const fbExpired = fbClaims?.exp && fbClaims.exp <= nowSec;
+  const cachedExpired = cachedClaims?.exp && cachedClaims.exp <= nowSec;
 
-  if (envExpired && !fbExpired) {
-    console.warn(
-      `[Bakong] env.BAKONG_TOKEN is expired (exp=${envClaims.exp}); falling back to newer worker token (iat=${fbClaims?.iat}).`
-    );
-    return { token: fallbackTok, source: "worker_fallback(newer)" };
+  if (envExpired && !cachedExpired) {
+    return { token: cachedTok, source: "runtime_renewed" };
   }
-  if ((fbClaims?.iat || 0) > (envClaims?.iat || 0)) {
-    console.warn(
-      `[Bakong] env.BAKONG_TOKEN has older iat (${envClaims?.iat}) than worker token (${fbClaims?.iat}); using newer token.`
-    );
-    return { token: fallbackTok, source: "worker_fallback(newer_iat)" };
+  if ((cachedClaims?.iat || 0) > (envClaims?.iat || 0)) {
+    return { token: cachedTok, source: "runtime_renewed" };
   }
   return { token: envTok, source: "env.BAKONG_TOKEN" };
 }
 
 async function checkBakongMd5(md5Hash, env) {
+  const cleanMd5 = String(md5Hash || "").trim().toLowerCase();
+  const maskedMd5 = redactMd5(cleanMd5);
+  const relayUrl = String(env?.BAKONG_RELAY_URL || "").trim().replace(/\/+$/, "");
+  const relaySecret = String(env?.BAKONG_RELAY_SECRET || "").trim();
+
+  if (relayUrl) {
+    const tokenSource = "env.BAKONG_RELAY_URL";
+    const relayEndpoint = `${relayUrl}/api/bakong/check-md5`;
+    const reqHeaders = {
+      "Content-Type": "application/json",
+      Accept: "application/json",
+    };
+    if (relaySecret) {
+      reqHeaders["x-relay-secret"] = relaySecret;
+    }
+
+    try {
+      const resp = await fetch(relayEndpoint, {
+        method: "POST",
+        headers: reqHeaders,
+        body: JSON.stringify({ md5: cleanMd5 }),
+      });
+      const rawText = await resp.text();
+      const data = safeJsonParse(rawText, {});
+      const responseCode = data?.responseCode ?? null;
+      const bakongErrorCode = data?.errorCode ?? null;
+      const responseMessage =
+        data?.responseMessage || data?.errorMessage || data?.error || "";
+
+      console.log(
+        `[Bakong relay check-md5] md5=${maskedMd5} status=${resp.status} responseCode=${responseCode ?? "null"} errorCode=${bakongErrorCode ?? "null"} source=${tokenSource}`
+      );
+
+      if (bakongErrorCode === 17) {
+        const msg =
+          responseMessage ||
+          "Daily request limit of 100 exceeded on Bakong Open API. Please try again tomorrow.";
+        console.error(`[Bakong DAILY LIMIT 17] md5=${maskedMd5} status=${resp.status}: ${msg}`);
+        return {
+          paid: false,
+          gateway_error: true,
+          http_status: resp.status,
+          response_code: responseCode,
+          bakong_error_code: bakongErrorCode,
+          error_code: "BAKONG_DAILY_LIMIT_EXCEEDED",
+          error_message: msg,
+          token_source: tokenSource,
+          raw: data,
+        };
+      }
+
+      if (resp.status === 401 || bakongErrorCode === 6) {
+        const msg =
+          responseMessage ||
+          `Bakong relay or upstream rejected credentials (HTTP ${resp.status}, errorCode=${bakongErrorCode}).`;
+        console.error(`[Bakong AUTH ERROR] md5=${maskedMd5} status=${resp.status}: ${msg}`);
+        return {
+          paid: false,
+          gateway_error: true,
+          http_status: resp.status,
+          response_code: responseCode,
+          bakong_error_code: bakongErrorCode,
+          error_code: "BAKONG_UNAUTHORIZED",
+          error_message: msg,
+          token_source: tokenSource,
+          raw: data,
+          raw_text: rawText.slice(0, 400),
+        };
+      }
+
+      if (resp.status === 403) {
+        const isCloudFront = rawText.includes("CloudFront") || rawText.includes("403 ERROR");
+        const msg = isCloudFront
+          ? "Bakong API returned HTTP 403 Forbidden (CloudFront geo-restriction)."
+          : responseMessage || "Bakong API returned HTTP 403 Forbidden.";
+        console.error(`[Bakong 403 FORBIDDEN] md5=${maskedMd5} cloudfront=${isCloudFront}`);
+        return {
+          paid: false,
+          gateway_error: true,
+          http_status: resp.status,
+          response_code: responseCode,
+          bakong_error_code: bakongErrorCode,
+          error_code: isCloudFront ? "BAKONG_CLOUDFRONT_GEO_BLOCKED" : "BAKONG_FORBIDDEN",
+          error_message: msg,
+          token_source: tokenSource,
+          raw: data,
+          raw_text: rawText.slice(0, 400),
+        };
+      }
+
+      if (resp.status === 429 || resp.status >= 400) {
+        const msg =
+          responseMessage || `Bakong relay returned HTTP ${resp.status}`;
+        console.error(`[Bakong HTTP ${resp.status}] md5=${maskedMd5}: ${msg}`);
+        return {
+          paid: false,
+          gateway_error: true,
+          http_status: resp.status,
+          response_code: responseCode,
+          bakong_error_code: bakongErrorCode,
+          error_code: resp.status === 429 ? "BAKONG_RATE_LIMITED" : `BAKONG_HTTP_${resp.status}`,
+          error_message: msg,
+          token_source: tokenSource,
+          raw: data,
+          raw_text: rawText.slice(0, 400),
+        };
+      }
+
+      const statusStr = String(data?.data?.status || data?.status || "").toUpperCase();
+      const paid =
+        responseCode === 0 ||
+        statusStr === "PAID" ||
+        (responseCode === 0 &&
+          Boolean(data?.data) &&
+          statusStr !== "UNPAID" &&
+          statusStr !== "SCANNED" &&
+          statusStr !== "EXPIRED");
+      const failed = bakongErrorCode === 3 || statusStr === "FAILED";
+      const notFound = bakongErrorCode === 1;
+
+      return {
+        paid,
+        failed,
+        not_found: notFound,
+        gateway_error: false,
+        http_status: resp.status,
+        response_code: responseCode,
+        bakong_error_code: bakongErrorCode,
+        error_code: paid
+          ? null
+          : failed
+          ? "TRANSACTION_FAILED"
+          : notFound
+          ? "TRANSACTION_NOT_FOUND"
+          : bakongErrorCode
+          ? `BAKONG_ERROR_${bakongErrorCode}`
+          : null,
+        error_message: paid ? null : responseMessage || null,
+        token_source: tokenSource,
+        raw: data,
+      };
+    } catch (e) {
+      console.error(`[Bakong relay exception] md5=${maskedMd5}:`, e?.message || e);
+      return {
+        paid: false,
+        gateway_error: true,
+        http_status: null,
+        response_code: null,
+        bakong_error_code: null,
+        error_code: "BAKONG_RELAY_NETWORK_ERROR",
+        error_message: String(e),
+        token_source: tokenSource,
+      };
+    }
+  }
+
+  // Optional direct Bakong fallback when BAKONG_RELAY_URL is unset
   const { token: activeToken, source: tokenSource } = selectActiveBakongToken(env);
   if (!activeToken) {
-    console.error("[Bakong] Missing BAKONG_TOKEN in both env and fallback.");
+    console.error(`[Bakong] Missing BAKONG_TOKEN and BAKONG_RELAY_URL (md5=${maskedMd5}).`);
     return {
       paid: false,
       gateway_error: true,
@@ -664,7 +822,8 @@ async function checkBakongMd5(md5Hash, env) {
       response_code: null,
       bakong_error_code: null,
       error_code: "BAKONG_TOKEN_MISSING",
-      error_message: "BAKONG_TOKEN is missing. Configure secret via `npx wrangler secret put BAKONG_TOKEN`.",
+      error_message:
+        "Configure BAKONG_RELAY_URL (+ BAKONG_RELAY_SECRET) or BAKONG_TOKEN via `npx wrangler secret put`.",
       token_source: tokenSource,
     };
   }
@@ -676,11 +835,11 @@ async function checkBakongMd5(md5Hash, env) {
   const apiPrefix = baseUrl.endsWith("/v1") ? baseUrl : `${baseUrl}/v1`;
   const reqHeaders = {
     "Content-Type": "application/json",
+    Accept: "application/json",
     Authorization: `Bearer ${activeToken}`,
     "X-Device-Id": "protech-django-payments",
     "X-Request-Id": crypto.randomUUID(),
   };
-  const cleanMd5 = String(md5Hash || "").trim().toLowerCase();
   try {
     let resp = await fetch(`${apiPrefix}/check_transaction_by_md5`, {
       method: "POST",
@@ -690,10 +849,10 @@ async function checkBakongMd5(md5Hash, env) {
     let rawText = await resp.text();
     let data = safeJsonParse(rawText, {});
     console.log(
-      `[Bakong check_transaction_by_md5] md5=${cleanMd5} status=${resp.status} responseCode=${data?.responseCode ?? "null"} errorCode=${data?.errorCode ?? "null"} token_source=${tokenSource}`
+      `[Bakong direct check_transaction_by_md5] md5=${maskedMd5} status=${resp.status} responseCode=${data?.responseCode ?? "null"} errorCode=${data?.errorCode ?? "null"} token_source=${tokenSource}`
     );
 
-    if (!isRelay && (resp.status === 401 || data?.errorCode === 6)) {
+    if (!isRelay && (resp.status === 401 || data?.errorCode === 6) && env?.BAKONG_EMAIL) {
       console.warn(
         `[Bakong] Token rejected (HTTP ${resp.status}, errorCode=${data?.errorCode}); attempting /v1/renew_token...`
       );
@@ -703,12 +862,12 @@ async function checkBakongMd5(md5Hash, env) {
           "Content-Type": "application/json",
           "X-Device-Id": "protech-django-payments",
         },
-        body: JSON.stringify({ email: env?.BAKONG_EMAIL || "hengly9723@gmail.com" }),
+        body: JSON.stringify({ email: env.BAKONG_EMAIL }),
       });
       const renewData = await renewResp.json().catch(() => ({}));
       if (renewData?.data?.token) {
-        bakongToken = renewData.data.token;
-        reqHeaders.Authorization = `Bearer ${bakongToken}`;
+        renewedBakongToken = renewData.data.token;
+        reqHeaders.Authorization = `Bearer ${renewedBakongToken}`;
         reqHeaders["X-Request-Id"] = crypto.randomUUID();
         resp = await fetch(`${apiPrefix}/check_transaction_by_md5`, {
           method: "POST",
@@ -718,11 +877,11 @@ async function checkBakongMd5(md5Hash, env) {
         rawText = await resp.text();
         data = safeJsonParse(rawText, {});
         console.log(
-          `[Bakong check_transaction_by_md5 retry] md5=${cleanMd5} status=${resp.status} responseCode=${data?.responseCode ?? "null"} errorCode=${data?.errorCode ?? "null"}`
+          `[Bakong check_transaction_by_md5 retry] md5=${maskedMd5} status=${resp.status} responseCode=${data?.responseCode ?? "null"} errorCode=${data?.errorCode ?? "null"}`
         );
       } else {
         console.error(
-          `[Bakong renew_token failed] status=${renewResp.status} body=${JSON.stringify(renewData)}`
+          `[Bakong renew_token failed] status=${renewResp.status} errorCode=${renewData?.errorCode ?? "null"}`
         );
       }
     }
@@ -735,7 +894,7 @@ async function checkBakongMd5(md5Hash, env) {
       const msg =
         responseMessage ||
         "Daily request limit of 100 exceeded on Bakong Open API. Please try again tomorrow.";
-      console.error(`[Bakong DAILY LIMIT 17] md5=${md5Hash}: ${msg}`);
+      console.error(`[Bakong DAILY LIMIT 17] md5=${maskedMd5}: ${msg}`);
       return {
         paid: false,
         gateway_error: true,
@@ -753,7 +912,7 @@ async function checkBakongMd5(md5Hash, env) {
       const msg =
         responseMessage ||
         `Bakong API rejected Authorization Bearer token (HTTP ${resp.status}, errorCode=${bakongErrorCode}).`;
-      console.error(`[Bakong AUTH ERROR] md5=${md5Hash}: ${msg}`);
+      console.error(`[Bakong AUTH ERROR] md5=${maskedMd5}: ${msg}`);
       return {
         paid: false,
         gateway_error: true,
@@ -773,7 +932,7 @@ async function checkBakongMd5(md5Hash, env) {
       const msg = isCloudFront
         ? "Bakong API returned HTTP 403 Forbidden (Amazon CloudFront blocked outbound Cloudflare Worker IP due to Cambodia geo-restriction)."
         : responseMessage || "Bakong API returned HTTP 403 Forbidden.";
-      console.error(`[Bakong 403 FORBIDDEN] md5=${md5Hash}: ${msg}`);
+      console.error(`[Bakong 403 FORBIDDEN] md5=${maskedMd5} cloudfront=${isCloudFront}`);
       return {
         paid: false,
         gateway_error: true,
@@ -790,8 +949,8 @@ async function checkBakongMd5(md5Hash, env) {
 
     if (resp.status === 429 || resp.status >= 400) {
       const msg =
-        responseMessage || `Bakong API returned HTTP ${resp.status}: ${rawText.slice(0, 200)}`;
-      console.error(`[Bakong HTTP ${resp.status}] md5=${md5Hash}: ${msg}`);
+        responseMessage || `Bakong API returned HTTP ${resp.status}`;
+      console.error(`[Bakong HTTP ${resp.status}] md5=${maskedMd5}: ${msg}`);
       return {
         paid: false,
         gateway_error: true,
@@ -842,7 +1001,7 @@ async function checkBakongMd5(md5Hash, env) {
       raw: data,
     };
   } catch (e) {
-    console.error(`[Bakong check_transaction_by_md5 exception] md5=${md5Hash}:`, e);
+    console.error(`[Bakong check_transaction_by_md5 exception] md5=${maskedMd5}:`, e?.message || e);
     return {
       paid: false,
       gateway_error: true,
