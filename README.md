@@ -7,7 +7,7 @@ Enterprise Full-Stack E-Commerce Platform built with **Django REST Framework + P
 ## 🏛️ System Architecture
 
 ```
-ReactJsXdjango/
+Protech_store/
 ├── Backend/                 # Django 6 + Django REST Framework
 │   ├── core/                # Project settings, URLs, Swagger docs, global exceptions
 │   ├── accounts/            # Users, JWT Auth, RBAC Roles & Permissions, Addresses
